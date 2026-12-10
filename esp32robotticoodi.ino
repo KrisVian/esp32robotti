@@ -5,11 +5,11 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
  
-const char* ssid = "R15-CAAC";
-const char* password = "nccrg48898";
+const char* ssid = "";
+const char* password = "";
  
 // Backend
-const char* BACKEND_URL = "http://192.168.0.212:8000/robotit/";
+const char* BACKEND_URL = "http://192.168.1.104:8000/robotit/";
  
 // Laitteen tiedot
 const char* DEVICE_NAME = "ESP32_Device";
@@ -19,6 +19,12 @@ WebServer server(80);
  
 #define I2C_ADDRESS 0x0F   // default Grove I2C motor driver address
  
+#define ULTRASONIC_TRIG_PIN 13
+#define ULTRASONIC_ECHO_PIN 12
+#define OBSTACLE_DISTANCE_CM 20.0
+#define AUTO_REVERSE_MS 500
+#define AUTO_TURN_MS 700
+ 
 int currentSpeed = 50;
 unsigned long lastLocationSend = 0;
 float x = 0.0;
@@ -27,6 +33,17 @@ int commandedLeftSpeed = 0;
 int commandedRightSpeed = 0;
 unsigned long lastMovementUpdate = 0;
 const float MOVEMENT_PER_SECOND = 0.20;
+bool autoMode = false;
+ 
+enum AutoState {
+  Auto_forward,
+  Auto_reverse,
+  Auto_turn
+};
+ 
+AutoState autoState = Auto_forward;
+unsigned long autoStateStart = 0;
+bool turnLeftNext = true;
  
 void updateMovement() {
   unsigned long now = millis();
@@ -88,6 +105,8 @@ void handleRoot() {
       function stopRobot() { fetch('/stop'); }
       function moveRight() { fetch('/right'); }
       function moveReverse() { fetch('/reverse'); }
+      function enableAutoMode() { fetch('/auto-on'); }
+      function disableAutoMode() { fetch('/auto-off'); }
  
       function updateMotorSpeed(pos) {
         document.getElementById('motorSpeed').innerHTML = pos;
@@ -109,6 +128,10 @@ void handleRoot() {
     </div>
  
     <p><button class="button" onclick="moveReverse()">REVERSE</button></p>
+    <p>
+      <button class="button" onclick="enableAutoMode()">AUTO MODE</button>
+      <button class="button button2" onclick="disableAutoMode()">AUTO OFF</button>
+    </p>
     <p>Motor Speed: <span id="motorSpeed">50</span></p>
     <input type="range" min="0" max="100" step="5" id="motorSlider" oninput="updateMotorSpeed(this.value)" value="50" />
   </body>
@@ -119,6 +142,7 @@ void handleRoot() {
 }
  
 void handleForward() {
+  autoMode = false;
   Serial.println("Forward");
   Serial.println(currentSpeed);
   setMotorSpeed(-currentSpeed, currentSpeed);
@@ -126,6 +150,7 @@ void handleForward() {
 }
  
 void handleReverse() {
+  autoMode = false;
   Serial.println("Reverse");
   Serial.println(currentSpeed);
   setMotorSpeed(currentSpeed, -currentSpeed);
@@ -133,6 +158,7 @@ void handleReverse() {
 }
  
 void handleLeft() {
+  autoMode = false;
   Serial.println("Left");
   Serial.println(currentSpeed);
   setMotorSpeed(-currentSpeed, -currentSpeed * 0.7);
@@ -140,6 +166,7 @@ void handleLeft() {
 }
  
 void handleRight() {
+  autoMode = false;
   Serial.println("Right");
   Serial.println(currentSpeed);
   setMotorSpeed(currentSpeed, currentSpeed * 0.7);
@@ -147,13 +174,94 @@ void handleRight() {
 }
  
 void handleStop() {
+  autoMode = false;
   Serial.println("Stop");
-  
+ 
+  updateMovement();
   commandedLeftSpeed = 0;
   commandedRightSpeed = 0;
-  updateMovement();
   Motor.stop(MOTOR1);
   Motor.stop(MOTOR2);
+  server.send(200);
+}
+ 
+float getDistanceCm() {
+  digitalWrite(ULTRASONIC_TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(ULTRASONIC_TRIG_PIN, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(ULTRASONIC_TRIG_PIN, LOW);
+ 
+  unsigned long duration = pulseIn(ULTRASONIC_ECHO_PIN, HIGH, 30000);
+  if (duration == 0) {
+    return -1.0;
+  }
+ 
+  return duration / 58.0;
+}
+ 
+void stopForAuto() {
+  updateMovement();
+  commandedLeftSpeed = 0;
+  commandedRightSpeed = 0;
+  Motor.stop(MOTOR1);
+  Motor.stop(MOTOR2);
+}
+ 
+void handleAutoMode() {
+  unsigned long now = millis();
+ 
+  switch (autoState) {
+    case Auto_forward: {
+      float distance = getDistanceCm();
+      if (distance > 0 && distance < OBSTACLE_DISTANCE_CM) {
+        stopForAuto();
+        autoState = Auto_reverse;
+        autoStateStart = now;
+      } else {
+        setMotorSpeed(-currentSpeed, currentSpeed);
+      }
+      break;
+    }
+ 
+    case Auto_reverse:
+      if (now - autoStateStart >= AUTO_REVERSE_MS) {
+        stopForAuto();
+        autoState = Auto_turn;
+        autoStateStart = now;
+      } else {
+        setMotorSpeed(currentSpeed, -currentSpeed);
+      }
+      break;
+ 
+    case Auto_turn:
+      if (turnLeftNext) {
+        setMotorSpeed(-currentSpeed, -currentSpeed * 0.7);
+      } else {
+        setMotorSpeed(currentSpeed, currentSpeed * 0.7);
+      }
+ 
+      if (now - autoStateStart >= AUTO_TURN_MS) {
+        stopForAuto();
+        turnLeftNext = !turnLeftNext;
+        autoState = Auto_forward;
+      }
+      break;
+  }
+}
+ 
+void handleAutoOn() {
+  autoMode = true;
+  autoState = Auto_forward;
+  autoStateStart = millis();
+  Serial.println("Automatic mode enabled");
+  server.send(200);
+}
+ 
+void handleAutoOff() {
+  autoMode = false;
+  stopForAuto();
+  Serial.println("Automatic mode disabled");
   server.send(200);
 }
  
@@ -227,6 +335,9 @@ void setup() {
   Serial.begin(115200);
  
   Motor.begin(I2C_ADDRESS);
+  pinMode(ULTRASONIC_TRIG_PIN, OUTPUT);
+  pinMode(ULTRASONIC_ECHO_PIN, INPUT);
+  digitalWrite(ULTRASONIC_TRIG_PIN, LOW);
  
   Serial.print("Connecting to WiFi");
   Serial.println(ssid);
@@ -251,6 +362,8 @@ void setup() {
   server.on("/right", handleRight);
   server.on("/reverse", handleReverse);
   server.on("/speed", handleSpeed);
+  server.on("/auto-on", handleAutoOn);
+  server.on("/auto-off", handleAutoOff);
  
   server.begin();
   Serial.println("Web server started");
@@ -259,6 +372,10 @@ void setup() {
 void loop() {
   server.handleClient();
   updateMovement();
+ 
+  if (autoMode) {
+    handleAutoMode();
+  }
  
   unsigned long now = millis();
   if (now - lastLocationSend >= 10000) {
